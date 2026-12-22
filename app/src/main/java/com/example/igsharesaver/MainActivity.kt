@@ -1,8 +1,7 @@
 package com.example.igsharesaver
 
-import android.app.DownloadManager
 import android.content.Intent
-import android.net.Uri
+import android.media.MediaScannerConnection
 import android.os.Bundle
 import android.os.Environment
 import android.widget.Button
@@ -12,149 +11,160 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusView: TextView
-    private lateinit var tokenInput: EditText
+    private lateinit var urlInput: EditText
+    private var engineReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val prefs = getSharedPreferences("ig_saver_prefs", MODE_PRIVATE)
-        val savedToken = prefs.getString("access_token", "").orEmpty()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 80, 48, 48)
         }
 
-        tokenInput = EditText(this).apply {
-            hint = "Instagram Graph API Access Token"
-            setText(savedToken)
+        urlInput = EditText(this).apply {
+            hint = "Instagram veya TikTok bağlantısı yapıştırın"
         }
 
-        val saveBtn = Button(this).apply {
-            text = "Token Kaydet"
+        val downloadBtn = Button(this).apply {
+            text = "En Yüksek Kalitede İndir"
             setOnClickListener {
-                prefs.edit().putString("access_token", tokenInput.text.toString().trim()).apply()
-                Toast.makeText(this@MainActivity, "Token kaydedildi", Toast.LENGTH_SHORT).show()
+                val url = urlInput.text.toString().trim()
+                if (url.isNotBlank()) startDownload(url)
             }
         }
 
-        statusView = TextView(this).apply {
-            textSize = 15f
-            setPadding(0, 32, 0, 0)
+        val updateBtn = Button(this).apply {
+            text = "İndirme Motorunu Güncelle (yt-dlp)"
+            setOnClickListener { updateEngine() }
         }
 
-        root.addView(tokenInput)
-        root.addView(saveBtn)
+        statusView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 32, 0, 0)
+            text = "Motor hazırlanıyor..."
+        }
+
+        root.addView(urlInput)
+        root.addView(downloadBtn)
+        root.addView(updateBtn)
         root.addView(statusView)
         setContentView(ScrollView(this).apply { addView(root) })
 
-        val sharedText = if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        val sharedUrl = extractSharedUrl(intent)
+        if (sharedUrl.isNotBlank()) {
+            urlInput.setText(sharedUrl)
+        }
+
+        initEngine(autoStartUrl = sharedUrl)
+    }
+
+    private fun extractSharedUrl(intent: Intent?): String {
+        val text = if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
         } else {
             ""
         }
-
-        val url = Regex("""https?://\S+""").find(sharedText)?.value.orEmpty()
-        if (url.isBlank()) {
-            statusView.text = "Token'ı kaydedip Instagram'da bir gönderide Paylaş > IG Saver seçin."
-            return
-        }
-
-        val token = tokenInput.text.toString().trim()
-        if (token.isBlank()) {
-            statusView.text = "Yakalanan link:\n$url\n\nÖnce Graph API Access Token girip kaydedin."
-            return
-        }
-
-        statusView.text = "Yakalanan link:\n$url\n\nHesap medyaları kontrol ediliyor..."
-        fetchAndDownloadMatchingMedia(url, token)
+        return Regex("""https?://\S+""").find(text)?.value.orEmpty()
     }
 
-    private fun extractShortcode(url: String): String? {
-        val match = Regex("""/(?:p|reel|tv)/([A-Za-z0-9_-]+)""").find(url)
-        return match?.groupValues?.getOrNull(1)
-    }
-
-    private fun fetchAndDownloadMatchingMedia(sharedUrl: String, token: String) {
-        val shortcode = extractShortcode(sharedUrl)
+    private fun initEngine(autoStartUrl: String) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val endpoint = "https://graph.instagram.com/me/media?fields=id,media_type,media_url,permalink,children{media_type,media_url}&access_token=$token"
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 15000
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val data = JSONObject(body).optJSONArray("data")
-
-                val targets = mutableListOf<Pair<String, String>>()
-                if (data != null) {
-                    for (i in 0 until data.length()) {
-                        val item = data.getJSONObject(i)
-                        val permalink = item.optString("permalink")
-                        val matches = (shortcode != null && permalink.contains("/$shortcode/")) ||
-                            sharedUrl.contains(permalink.trimEnd('/'))
-
-                        if (matches) {
-                            val children = item.optJSONObject("children")?.optJSONArray("data")
-                            if (children != null && children.length() > 0) {
-                                for (c in 0 until children.length()) {
-                                    val child = children.getJSONObject(c)
-                                    val cUrl = child.optString("media_url")
-                                    val cType = child.optString("media_type")
-                                    if (cUrl.isNotBlank()) {
-                                        val ext = if (cType == "VIDEO") "mp4" else "jpg"
-                                        targets.add("ig_${shortcode ?: "media"}_${c + 1}.$ext" to cUrl)
-                                    }
-                                }
-                            } else {
-                                val mUrl = item.optString("media_url")
-                                val mType = item.optString("media_type")
-                                if (mUrl.isNotBlank()) {
-                                    val ext = if (mType == "VIDEO") "mp4" else "jpg"
-                                    targets.add("ig_${shortcode ?: "media"}.$ext" to mUrl)
-                                }
-                            }
-                            break
-                        }
-                    }
-                }
-
+                YoutubeDL.getInstance().init(applicationContext)
+                FFmpeg.getInstance().init(applicationContext)
+                engineReady = true
                 withContext(Dispatchers.Main) {
-                    if (targets.isEmpty()) {
-                        statusView.text = "Eşleşen gönderi bulunamadı. Token yetkilerini veya gönderinin kendi hesabına ait olduğunu kontrol edin."
-                    } else {
-                        targets.forEach { (name, mediaUrl) -> enqueueDownload(mediaUrl, name) }
-                        statusView.text = "${targets.size} adet medya İndirilenler klasörüne kuyruklandı."
+                    statusView.text = "Motor hazır (Reklamsız yt-dlp + FFmpeg)."
+                    if (autoStartUrl.isNotBlank()) {
+                        startDownload(autoStartUrl)
                     }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    statusView.text = "API hatası: ${e.localizedMessage ?: "Bilinmeyen hata"}"
+                    statusView.text = "Motor başlatma hatası: ${e.localizedMessage}"
                 }
             }
         }
     }
 
-    private fun enqueueDownload(mediaUrl: String, fileName: String) {
-        val request = DownloadManager.Request(Uri.parse(mediaUrl))
-            .setTitle(fileName)
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+    private fun updateEngine() {
+        statusView.text = "yt-dlp güncelleniyor..."
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(
+                    applicationContext,
+                    YoutubeDL.UpdateChannel._STABLE
+                )
+                withContext(Dispatchers.Main) {
+                    statusView.text = "Güncelleme durumu: $status"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    statusView.text = "Güncelleme hatası: ${e.localizedMessage}"
+                }
+            }
+        }
+    }
 
-        val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-        dm.enqueue(request)
-        Toast.makeText(this, "İndirme başlatıldı: $fileName", Toast.LENGTH_SHORT).show()
+    private fun startDownload(url: String) {
+        if (!engineReady) {
+            Toast.makeText(this, "Motor henüz hazır değil, birkaç saniye bekleyin.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        statusView.text = "Çözümleniyor ve indiriliyor:\n$url"
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val outDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "IGSaver"
+                ).apply { mkdirs() }
+
+                val request = YoutubeDLRequest(url).apply {
+                    addOption("-o", "${outDir.absolutePath}/%(title).60s_%(id)s.%(ext)s")
+                    addOption("-f", "bestvideo+bestaudio/best")
+                    addOption("--merge-output-format", "mp4")
+                }
+
+                YoutubeDL.getInstance().execute(request) { progress, _, line ->
+                    runOnUiThread {
+                        if (progress >= 0) {
+                            statusView.text = "İndiriliyor: %${progress.toInt()}\n$line"
+                        }
+                    }
+                }
+
+                outDir.listFiles()?.forEach { file ->
+                    MediaScannerConnection.scanFile(
+                        applicationContext,
+                        arrayOf(file.absolutePath),
+                        null,
+                        null
+                    )
+                }
+
+                withContext(Dispatchers.Main) {
+                    statusView.text = "Tamamlandı! Dosya konumu:\nDownload/IGSaver"
+                    Toast.makeText(this@MainActivity, "İndirme tamamlandı!", Toast.LENGTH_LONG).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    statusView.text = "İndirme hatası:\n${e.localizedMessage}"
+                }
+            }
+        }
     }
 }
