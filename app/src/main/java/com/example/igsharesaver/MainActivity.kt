@@ -75,7 +75,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val updateBtn = Button(this).apply {
-            text = "İndirme Motorunu Güncelle (yt-dlp)"
+            text = "Update Download Engine"
             setOnClickListener { updateEngine() }
         }
 
