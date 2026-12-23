@@ -1,23 +1,27 @@
 package com.example.igsharesaver
 
+import android.Manifest
 import android.content.Intent
-import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.yausername.ffmpeg.FFmpeg
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.tabs.TabLayout
 import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,11 +29,14 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusView: TextView
     private lateinit var urlInput: EditText
     private lateinit var ytQualityLabel: TextView
     private lateinit var qualitySpinner: Spinner
-    private var engineReady = false
+    private lateinit var tabLayout: TabLayout
+    private lateinit var listContainer: LinearLayout
+    private lateinit var clearCompletedBtn: Button
+
+    private var selectedTabIndex = 0
 
     private val ytOptions = listOf(
         "4K (2160p)",
@@ -38,12 +45,17 @@ class MainActivity : AppCompatActivity() {
         "MP3 (Ses)"
     )
 
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DownloadQueueManager.init(applicationContext)
+        requestNotificationPermissionIfNeeded()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 80, 48, 48)
+            setPadding(40, 72, 40, 40)
         }
 
         urlInput = EditText(this).apply {
@@ -53,7 +65,7 @@ class MainActivity : AppCompatActivity() {
         ytQualityLabel = TextView(this).apply {
             text = "YouTube Kalite / Format:"
             textSize = 14f
-            setPadding(0, 24, 0, 8)
+            setPadding(0, 16, 0, 6)
             visibility = View.GONE
         }
 
@@ -70,7 +82,9 @@ class MainActivity : AppCompatActivity() {
             text = "Download"
             setOnClickListener {
                 val url = urlInput.text.toString().trim()
-                if (url.isNotBlank()) startDownload(url)
+                if (url.isNotBlank()) {
+                    queueUrl(url)
+                }
             }
         }
 
@@ -79,10 +93,28 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { updateEngine() }
         }
 
-        statusView = TextView(this).apply {
-            textSize = 14f
-            setPadding(0, 32, 0, 0)
-            text = "Motor hazırlanıyor..."
+        tabLayout = TabLayout(this).apply {
+            addTab(newTab().setText("İndirme Listesi"))
+            addTab(newTab().setText("Tamamlananlar"))
+            addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                override fun onTabSelected(tab: TabLayout.Tab?) {
+                    selectedTabIndex = tab?.position ?: 0
+                    renderList(DownloadQueueManager.items.value)
+                }
+                override fun onTabUnselected(tab: TabLayout.Tab?) = Unit
+                override fun onTabReselected(tab: TabLayout.Tab?) = Unit
+            })
+        }
+
+        clearCompletedBtn = Button(this).apply {
+            text = "Tamamlananları Temizle"
+            visibility = View.GONE
+            setOnClickListener { DownloadQueueManager.clearCompleted() }
+        }
+
+        listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 16, 0, 0)
         }
 
         root.addView(urlInput)
@@ -90,160 +122,150 @@ class MainActivity : AppCompatActivity() {
         root.addView(qualitySpinner)
         root.addView(downloadBtn)
         root.addView(updateBtn)
-        root.addView(statusView)
+        root.addView(tabLayout)
+        root.addView(clearCompletedBtn)
+        root.addView(listContainer)
+
         setContentView(ScrollView(this).apply { addView(root) })
 
-        val sharedUrl = extractSharedUrl(intent)
-        if (sharedUrl.isNotBlank()) {
-            urlInput.setText(sharedUrl)
+        handleIncomingIntent(intent)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                DownloadQueueManager.items.collect { items ->
+                    renderList(items)
+                }
+            }
         }
-        updateQualityUiVisibility(sharedUrl)
-
-        initEngine(autoStartUrl = sharedUrl)
     }
 
-    private fun isYouTubeUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        return lower.contains("youtube.com/") || lower.contains("youtu.be/")
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun updateQualityUiVisibility(url: String) {
-        val show = isYouTubeUrl(url)
-        ytQualityLabel.visibility = if (show) View.VISIBLE else View.GONE
-        qualitySpinner.visibility = if (show) View.VISIBLE else View.GONE
-    }
-
-    private fun extractSharedUrl(intent: Intent?): String {
+    private fun handleIncomingIntent(intent: Intent?) {
         val text = if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
         } else {
             ""
         }
-        return Regex("""https?://\S+""").find(text)?.value.orEmpty()
-    }
-
-    private fun initEngine(autoStartUrl: String) {
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                YoutubeDL.getInstance().init(applicationContext)
-                FFmpeg.getInstance().init(applicationContext)
-                engineReady = true
-                withContext(Dispatchers.Main) {
-                    statusView.text = if (isYouTubeUrl(autoStartUrl)) {
-                        "YouTube bağlantısı algılandı. Kaliteyi seçip İndir'e basın."
-                    } else {
-                        "Motor hazır (Reklamsız yt-dlp + FFmpeg)."
-                    }
-                    if (autoStartUrl.isNotBlank() && !isYouTubeUrl(autoStartUrl)) {
-                        startDownload(autoStartUrl)
-                    }
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    statusView.text = "Motor başlatma hatası: ${e.localizedMessage}"
-                }
+        val url = Regex("""https?://\S+""").find(text)?.value.orEmpty()
+        if (url.isNotBlank()) {
+            urlInput.setText(url)
+            val isYt = PlatformResolver.isYouTube(url)
+            ytQualityLabel.visibility = if (isYt) View.VISIBLE else View.GONE
+            qualitySpinner.visibility = if (isYt) View.VISIBLE else View.GONE
+            if (!isYt) {
+                queueUrl(url)
             }
         }
+    }
+
+    private fun queueUrl(url: String) {
+        val quality = ytOptions[qualitySpinner.selectedItemPosition]
+        DownloadForegroundService.enqueueAndStart(applicationContext, url, quality)
+        Toast.makeText(this, "Kuyruğa eklendi", Toast.LENGTH_SHORT).show()
     }
 
     private fun updateEngine() {
-        statusView.text = "yt-dlp güncelleniyor..."
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val status = YoutubeDL.getInstance().updateYoutubeDL(
+        Toast.makeText(this, "Motor güncelleniyor...", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                YoutubeDL.getInstance().init(applicationContext)
+                YoutubeDL.getInstance().updateYoutubeDL(
                     applicationContext,
                     YoutubeDL.UpdateChannel._STABLE
                 )
-                withContext(Dispatchers.Main) {
-                    statusView.text = "Güncelleme durumu: $status"
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    statusView.text = "Güncelleme hatası: ${e.localizedMessage}"
-                }
+            }
+            withContext(Dispatchers.Main) {
+                val msg = result.fold(
+                    onSuccess = { "Güncelleme: $it" },
+                    onFailure = { "Hata: ${it.localizedMessage}" }
+                )
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    private fun startDownload(url: String) {
-        updateQualityUiVisibility(url)
-        if (!engineReady) {
-            Toast.makeText(this, "Motor henüz hazır değil, birkaç saniye bekleyin.", Toast.LENGTH_SHORT).show()
+    private fun renderList(allItems: List<DownloadTaskItem>) {
+        val isCompletedTab = selectedTabIndex == 1
+        clearCompletedBtn.visibility = if (isCompletedTab && allItems.any { it.status == DownloadStatus.COMPLETED }) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+
+        val filtered = if (isCompletedTab) {
+            allItems.filter { it.status == DownloadStatus.COMPLETED }
+        } else {
+            allItems.filter { it.status != DownloadStatus.COMPLETED }
+        }
+
+        listContainer.removeAllViews()
+        if (filtered.isEmpty()) {
+            listContainer.addView(TextView(this).apply {
+                text = if (isCompletedTab) "Henüz tamamlanmış indirme yok." else "Kuyrukta bekleyen veya inen içerik yok."
+                setPadding(0, 16, 0, 16)
+            })
             return
         }
 
-        val isYt = isYouTubeUrl(url)
-        val selectedQuality = ytOptions[qualitySpinner.selectedItemPosition]
-
-        statusView.text = if (isYt) {
-            "YouTube indiriliyor ($selectedQuality):\n$url"
-        } else {
-            "En yüksek kalitede indiriliyor:\n$url"
-        }
-
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val outDir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "IGSaver"
-                ).apply { mkdirs() }
-
-                val request = YoutubeDLRequest(url).apply {
-                    addOption("-o", "${outDir.absolutePath}/%(title).60s_%(id)s.%(ext)s")
-
-                    if (isYt) {
-                        when (selectedQuality) {
-                            "4K (2160p)" -> {
-                                addOption("-f", "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best")
-                                addOption("--merge-output-format", "mp4")
-                            }
-                            "1080p" -> {
-                                addOption("-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
-                                addOption("--merge-output-format", "mp4")
-                            }
-                            "720p" -> {
-                                addOption("-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best")
-                                addOption("--merge-output-format", "mp4")
-                            }
-                            "MP3 (Ses)" -> {
-                                addOption("-f", "bestaudio/best")
-                                addOption("-x")
-                                addOption("--audio-format", "mp3")
-                                addOption("--audio-quality", "0")
-                            }
-                        }
-                    } else {
-                        addOption("-f", "bestvideo+bestaudio/best")
-                        addOption("--merge-output-format", "mp4")
-                    }
-                }
-
-                YoutubeDL.getInstance().execute(request) { progress, _, line ->
-                    runOnUiThread {
-                        if (progress >= 0) {
-                            statusView.text = "İndiriliyor: %${progress.toInt()}\n$line"
-                        }
-                    }
-                }
-
-                outDir.listFiles()?.forEach { file ->
-                    MediaScannerConnection.scanFile(
-                        applicationContext,
-                        arrayOf(file.absolutePath),
-                        null,
-                        null
-                    )
-                }
-
-                withContext(Dispatchers.Main) {
-                    statusView.text = "Tamamlandı! Dosya konumu:\nDownload/IGSaver"
-                    Toast.makeText(this@MainActivity, "İndirme tamamlandı!", Toast.LENGTH_LONG).show()
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    statusView.text = "İndirme hatası:\n${e.localizedMessage}"
-                }
+        filtered.forEach { item ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, 16, 0, 24)
             }
+
+            val title = TextView(this).apply {
+                text = "[${item.platform}] ${item.status.name} — %${item.progress}"
+                textSize = 14f
+            }
+            card.addView(title)
+
+            if (!isCompletedTab) {
+                val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    progress = item.progress
+                    isIndeterminate = item.status == DownloadStatus.QUEUED
+                }
+                card.addView(bar)
+            }
+
+            val detail = TextView(this).apply {
+                text = if (isCompletedTab) item.filePath else "${item.message}\n${item.url}"
+                textSize = 12f
+            }
+            card.addView(detail)
+
+            if (isCompletedTab && item.filePath.isNotBlank()) {
+                val openBtn = Button(this).apply {
+                    text = "Dosyayı Göster"
+                    setOnClickListener { openFileLocation(item.filePath) }
+                }
+                card.addView(openBtn)
+            }
+
+            listContainer.addView(card)
+        }
+    }
+
+    private fun openFileLocation(path: String) {
+        val file = File(path)
+        val target = if (file.isDirectory) file else file.parentFile ?: file
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.fromFile(target), "*/*")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure {
+                Toast.makeText(this, "Klasör: Download/IGSaver", Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }
