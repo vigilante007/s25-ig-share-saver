@@ -67,7 +67,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val downloadBtn = Button(this).apply {
-            text = "İndir"
+            text = "Download"
             setOnClickListener {
                 val url = urlInput.text.toString().trim()
                 if (url.isNotBlank()) startDownload(url)
